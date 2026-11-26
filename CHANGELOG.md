@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0-fork.2] — TypeScript, this copy
+
+### Fixed — TypeScript: a classic file whose top-level list stops early says so
+
+- From upstream da87475 (#575). The legacy reader keeps what it read before the first top-level
+  record it can't read, and `SkpModel.unreadRootEntities` counts the entities it left out. It is 0
+  for a complete file, and always 0 for SketchUp 2021 and later.
+- A nonzero count is also logged, at the new `'warn'` level, with "stopped early" in the message.
+
+### Fixed — TypeScript: SketchUp 2019 and 2020 files whose tags have line styles open
+
+- From upstream 48a0f77 (#579) and ccef221. A tag with a line style points at a `CCustomLineStyle`
+  object, on plain and on textured tags alike. The reader now reads it and counts its slot, so
+  such files no longer stop with "no reader for class CCustomLineStyle".
+- Five SDK-saved fixtures come with them. The two textured ones are copied from upstream's C++ tests.
+
+### Fixed — TypeScript: a classic file with attached root texts no longer reports entities as unread
+
+- In a classic file, a root text can be followed by back-references that the text reader takes as
+  its attachments, although the root list counts them as its own items. The list loop then came up
+  short, read on into the data after the list, and counted entities as unread that had all been
+  read. When root texts take such references, the loop now counts them toward the list and stops
+  there if the list's end follows (the relationship records and the settings after them);
+  otherwise it reads on as before.
+- Made in this copy, not taken from upstream.
+
 ## [1.5.0-fork.1] — TypeScript, this copy
 
 ### Fixed — TypeScript: a classic file whose definition count equals a layer's slot opens
