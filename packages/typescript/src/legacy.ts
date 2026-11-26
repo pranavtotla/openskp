@@ -350,6 +350,10 @@ export class Archive {
   // per-entity-list instances an annotation's path wrote in full (see
   // pathRef) that the list has not listed yet, in order
   inlineStack: Set<number>[] = [];
+  // per-entity-list count of the refs texts' attach loops took (see
+  // readText), which the root list may count as its own items (see
+  // readEntityListInner)
+  textRefStack: number[] = [];
   // Called as each CComponentDefinition record completes. walkModel uses it
   // to build that definition's geometry right away and release its entity
   // objects, so the walk never holds the whole model's entity graph (see
@@ -1534,6 +1538,11 @@ function readText(ar: Archive, r: R): any {
     r.raw(6);
     attach.push(val);
   }
+  // the entity list being read may count these as its own items (see
+  // readEntityListInner)
+  if (attach.length > 0 && ar.textRefStack.length > 0) {
+    ar.textRefStack[ar.textRefStack.length - 1] += attach.length;
+  }
   return { k: 'text', text, db, attach, connect, paths };
 }
 
@@ -1546,6 +1555,7 @@ export function readEntityList(ar: Archive, r: R, count: number, owner: string):
   }
   ar.burnStack.push(0);
   ar.inlineStack.push(new Set<number>());
+  ar.textRefStack.push(0);
   try {
     readEntityListInner(ar, r, count, owner, ents);
     // An instance an annotation wrote in full (see pathRef) is one of this
@@ -1571,6 +1581,7 @@ export function readEntityList(ar: Archive, r: R, count: number, owner: string):
   } finally {
     ar.burnStack.pop();
     ar.inlineStack.pop();
+    ar.textRefStack.pop();
   }
 }
 
@@ -1582,6 +1593,7 @@ function readEntityListInner(
   ents: [number, string | null, any][]
 ): [number, string | null, any][] {
   const view = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+  let textRefsChecked = false;
   while (ents.length < count) {
     const p = r.pos;
     const inline = ar.inlineStack.length > 0 ? ar.inlineStack[ar.inlineStack.length - 1] : null;
@@ -1592,6 +1604,21 @@ function readEntityListInner(
         // and the list does not list again (see readEntityList)
         break;
       }
+    }
+    // A root text's attach loop (see readText) can take back-refs that the
+    // root list counts as its own items: past 0x7FFE objects every back-ref
+    // takes the escaped form the loop takes, and a root list can follow a
+    // text with back-refs to edges that root faces already wrote in full.
+    // Once the items read plus the refs taken reach the count, the list ends
+    // here if the root's end follows. If it doesn't, the list doesn't count
+    // them, and the loop reads on as before. This sum and the one above stay
+    // apart, so no item counts twice: a text's ref to an instance written in
+    // its path counts here, and the instance is still kept once, after the
+    // loop (see readEntityList).
+    const textRefs = ar.textRefStack.length > 0 ? ar.textRefStack[ar.textRefStack.length - 1] : 0;
+    if (owner === 'root' && !textRefsChecked && textRefs > 0 && ents.length + textRefs >= count) {
+      textRefsChecked = true;
+      if (rootListEndsAt(ar, r.data, p)) break;
     }
     const hasBurnCredit = owner === 'def' && ar.burnStack.length > 0 && ar.burnStack[ar.burnStack.length - 1] > 0;
     if (
@@ -1637,6 +1664,57 @@ function readEntityListInner(
     }
   }
   return ents;
+}
+
+/**
+ * True when the root entity list's end follows at `at`: a u32 count of the
+ * root's relationships, that many CRelationship records, a fixed run of bytes
+ * (7 in SketchUp 3, 9 in 4 to 2016, 10 from 2017, in every classic file at
+ * hand) and then a string, the first one after the records. A record is read
+ * as readRelationship reads it, except that only a null or a back-ref is
+ * accepted where an object is read: its attribute container and its two
+ * entity refs. A scratch cursor reads it all, so nothing is registered and
+ * the walk's cursor stays where it is.
+ */
+function rootListEndsAt(ar: Archive, data: Uint8Array, at: number): boolean {
+  const r = new R(data, at);
+  const ref = (): boolean => {
+    const [kind] = readTag(r);
+    return kind === 'null' || kind === 'obj';
+  };
+  try {
+    const nrel = r.u32();
+    if (nrel > 100000) return false; // as readDefinition
+    // the slots the records take, as readObject would number them: a class
+    // the first of them declares is referred to by its slot after that
+    let next = ar.nextSlot;
+    let declared: number | null = null;
+    for (let i = 0; i < nrel; i++) {
+      const [kind, slot] = readTag(r);
+      if (kind === 'decl') {
+        r.u16(); // schema
+        if (new TextDecoder('ascii').decode(r.raw(r.u16())) !== 'CRelationship') return false;
+        declared = next++;
+      } else if (kind === 'class') {
+        const ent = ar.slots.get(slot);
+        if (slot !== declared && !(ent !== undefined && ent[0] === 'class' && ent[1] === 'CRelationship')) return false;
+      } else {
+        return false;
+      }
+      next++;
+      if (!ref()) return false; // the attribute container
+      if (ar.hasPid) skipPid(r);
+      if (!ref() || !ref()) return false;
+    }
+    const gap = ar.ver >= 17 ? 10 : ar.ver >= FIRST_V4 ? 9 : 7;
+    for (let k = 0; k <= gap; k++) {
+      if (bytesEqual(data.subarray(r.pos + k, r.pos + k + 3), STR_MARKER)) return k === gap;
+    }
+    return false;
+  } catch (e) {
+    if (e instanceof RangeError) return false; // the file ends first
+    throw e;
+  }
 }
 
 function readDefinition(ar: Archive, r: R): any {
