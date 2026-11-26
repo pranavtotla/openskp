@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Archive, R, READERS, readEntityList } from '../src/legacy';
+import { Archive, R, READERS, readEntityList, walk } from '../src/legacy';
 import { parseSkp } from '../src/index';
 import { LogLevel } from '../src/observability';
 
@@ -175,6 +175,36 @@ describe('a root text followed by back-references the root list counts', () => {
     expect(got.unread).toBe(0);
     expect(got.stopped).toBe(false);
   });
+
+  it('ends the list at the root tail when the refs taken pass the count', () => {
+    // one item and 3 refs pass a count of 3: the stop needs the count
+    // reached, not met exactly
+    const head = [...textItem(), ...backRefs(3)];
+    const got = read([...head, ...rootTail()], 3, head.length);
+    expect(got.names).toEqual(['CText']);
+    expect(got.at).toBe(0);
+    expect(got.unread).toBe(0);
+    expect(got.stopped).toBe(false);
+  });
+
+  it("counts only the refs its own texts took, not a definition's", () => {
+    // one archive reads a definition's list, whose text takes 4 refs, and
+    // then the root list, whose text takes 3
+    const defList = [...textItem(), ...backRefs(4)];
+    const head = [...defList, ...newThing(), ...textItem(), ...backRefs(3)];
+    const data = [...head, ...rootTail()];
+    const ar = archive(data);
+    const r = new R(new Uint8Array(data), 0);
+    const def = readEntityList(ar, r, 1, 'def');
+    expect(def.map(([, name]) => name)).toEqual(['CText']);
+    expect(def[0][2].attach).toEqual(new Array(4).fill(EDGE));
+    expect(r.pos).toBe(defList.length);
+    const root = readEntityList(ar, r, 5, 'root');
+    expect(root.map(([, name]) => name)).toEqual(['CThing', 'CText']);
+    expect(r.pos - head.length).toBe(0);
+    expect(ar.unreadRootEntities).toBe(0);
+    expect(ar.rootStoppedEarly).toBe(false);
+  });
 });
 
 describe('a root text whose back-references the root list does not count', () => {
@@ -189,6 +219,18 @@ describe('a root text whose back-references the root list does not count', () =>
     expect(got.stopped).toBe(false);
   });
 
+  it('reads on past the root tail as before once the check failed', () => {
+    // the items read plus the refs taken first reach the count at an entity
+    // record, where the check fails; the list checks only once, so it reads
+    // on past the root tail as before
+    const head = [...textItem(), ...backRefs(3), ...newThing()];
+    const got = read([...head, ...rootTail()], 4, head.length);
+    expect(got.names).toEqual(['CText', 'CThing', null, null]);
+    expect(got.at).toBe(4);
+    expect(got.unread).toBe(0);
+    expect(got.stopped).toBe(false);
+  });
+
   // Each tail is not the root's end, so the list reads on as before: into the
   // tail, where today's reader reads items until the count is met or an item
   // fails. `at` is relative to the tail's start.
@@ -196,15 +238,18 @@ describe('a root text whose back-references the root list does not count', () =>
   it.each([
     ['a fixed run one byte short', rootTail(15, [], 3), ['CText', null, null, null], 6, 0, false],
     ['a fixed run one byte long', rootTail(15, [], 5), ['CText', null, null, null], 6, 0, false],
-    ['an implausible relationship count', [...u32(100_001), ...rootTail().slice(4)], ['CText'], 0, 3, true],
+    ['a count of 100001 followed by a null record', [...u32(100_001), ...rootTail().slice(4)], ['CText'], 0, 3, true],
     ['a record that is a null', rootTail(15, [zeros(2)]), ['CText'], 0, 3, true],
     ['a record that is a back-reference', rootTail(15, [backRef(EDGE)]), ['CText'], 0, 3, true],
     ['a record of another class', rootTail(15, [rec(u16(0x8000 | THING))]), ['CText'], 0, 3, true],
     ['a record whose class slot is unknown', rootTail(15, [rec(u16(0x8000 | 0x7000))]), ['CText'], 0, 3, true],
     ['a declaration of another class', rootTail(15, [rec(declare('CSectionPlane'))]), ['CText'], 0, 3, true],
     ['a declaration with a short name', rootTail(15, [rec(declare('CText'))]), ['CText'], 0, 3, true],
-    ['an attribute container written in full', rootTail(15, [[...u16(0x8000 | REL), ...newThing(), ...u16(EDGE), ...u16(EDGE)]]), ['CText'], 0, 3, true],
-    ['an entity ref that is a new object', rootTail(15, [rec(u16(0x8000 | REL), u16(EDGE), newThing())]), ['CText'], 0, 3, true],
+    // A parse that took the new object's class tag for a ref would leave out
+    // its 3-byte body and end 3 bytes early. These two runs are 3 bytes short,
+    // so such a parse would find the string just where the root's end has it.
+    ['an attribute container written in full', rootTail(15, [[...u16(0x8000 | REL), ...newThing(), ...u16(EDGE), ...u16(EDGE)]], 1), ['CText'], 0, 3, true],
+    ['an entity ref that is a new object', rootTail(15, [rec(u16(0x8000 | REL), u16(EDGE), newThing())], 1), ['CText'], 0, 3, true],
     ['a file that ends inside a record', [...u32(1), 0xff, 0x7f], ['CText'], 0, 3, true],
   ])('reads on as before at a tail with %s', (_what, tail, names, at, unread, stopped) => {
     const head = [...textItem(), ...backRefs(3)];
@@ -308,5 +353,9 @@ describe('a classic file whose last root text is followed by back-references its
     expect(model.root.edges).toEqual(base.root.edges);
     expect(model.root.texts).toEqual(base.root.texts);
     expect(model.root.texts.map((t) => t.text)).toEqual(['Dot', 'Closed arrow', 'Open arrow']);
+    // the list ends right after the inserted refs, with the fixture's 8 items
+    const { ar, root } = walk(patched(n));
+    expect(root.length).toBe(8);
+    expect(ar.r.pos).toBe(TEXT_END + 6 * n);
   });
 });
