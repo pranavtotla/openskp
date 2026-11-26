@@ -10,7 +10,7 @@
  * caller finds out *how far* a parse got before it got stuck, not just
  * *where*.
  */
-type LogLevel = 'debug' | 'info';
+type LogLevel = 'debug' | 'info' | 'warn';
 interface ProgressInfo {
     /** Which pipeline stage is reporting progress, e.g. "tlv_walk",
      * "legacy_defs", "build_scene". */
@@ -26,9 +26,10 @@ interface ParseOptions {
      * long walk, so a caller can report "N of M processed" without any extra
      * pass over the data. */
     onProgress?: (info: ProgressInfo) => void;
-    /** Called for start/stage/completion messages. `level` is "debug" for
-     * fine-grained detail, "info" for start/complete summaries - mirrors the
-     * Python port's `logging.DEBUG`/`logging.INFO` split. */
+    /** Called for start/stage/completion messages and partial-read warnings.
+     * `level` is "debug" for fine-grained detail, "info" for start/complete
+     * summaries, and "warn" for non-fatal warnings - mirrors the Python port's
+     * `logging.DEBUG`/`logging.INFO`/`logging.WARNING` split. */
     onLog?: (level: LogLevel, message: string) => void;
 }
 /** How often (in records/definitions/instances) to call `onProgress` during
@@ -353,6 +354,13 @@ interface SkpModel {
      * files, which carry no equivalent container, or when the tag isn't
      * found. */
     units: string | null;
+    /** How many top-level entities of a classic (pre-2021) file the reader
+     * couldn't read. It keeps what it read before the first root record it
+     * can't parse and drops that record and everything after it, so a nonzero
+     * count means the model lost geometry, components, groups, text or
+     * dimensions. Phantom entries the root count includes but the file never
+     * writes are not counted. Always 0 for VFF files. */
+    unreadRootEntities: number;
 }
 interface SectionPlane {
     plane: [number, number, number, number];
@@ -840,6 +848,7 @@ interface ParsedRawData {
     materialsByFolder: Map<string, Material>;
     styles: Style[];
     defsDict: Map<number | string, ParsedDefinition>;
+    unreadRootEntities?: number;
 }
 declare function buildModelFromParsed(parsed: ParsedRawData): SkpModel;
 /** Face-plane basis vectors (xr, yr) for UV projection, from a face

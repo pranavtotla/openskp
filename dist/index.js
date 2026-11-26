@@ -2054,7 +2054,8 @@ function buildModelFromParsed(parsed) {
     materials: finalMaterialsList,
     materialsById,
     styles,
-    units
+    units,
+    unreadRootEntities: parsed.unreadRootEntities ?? 0
   };
 }
 function buildDefinition(id, d, layerIdToName) {
@@ -2691,6 +2692,7 @@ var Archive = class {
   constructor(data, ver) {
     this.slots = /* @__PURE__ */ new Map();
     this.classSlot = /* @__PURE__ */ new Map();
+    this.firstClassSlot = /* @__PURE__ */ new Map();
     this.classSchema = /* @__PURE__ */ new Map();
     this.currentClass = null;
     this.currentObjSlot = null;
@@ -2699,6 +2701,7 @@ var Archive = class {
     this.readers = {};
     this.currentLoop = null;
     this.inEntityList = false;
+    this.seenLineStyle = false;
     // Burned store-map indices (see readEdgeUse): the writer maps an
     // annotation's connection points into the store map WITHOUT writing
     // bytes, so file back-references beyond each burn run ahead of the
@@ -2713,9 +2716,17 @@ var Archive = class {
     this.annotWatermark = null;
     this.burnStack = [];
     // per-entity-list burned-item credits
+    // Set when the root list stopped at a record it couldn't read, and how many
+    // of its declared entities that left out (see SkpModel.unreadRootEntities).
+    this.rootStoppedEarly = false;
+    this.unreadRootEntities = 0;
     // per-entity-list instances an annotation's path wrote in full (see
     // pathRef) that the list has not listed yet, in order
     this.inlineStack = [];
+    // per-entity-list count of the refs texts' attach loops took (see
+    // readText), which the root list may count as its own items (see
+    // readEntityListInner)
+    this.textRefStack = [];
     // Called as each CComponentDefinition record completes. walkModel uses it
     // to build that definition's geometry right away and release its entity
     // objects, so the walk never holds the whole model's entity graph (see
@@ -2758,6 +2769,9 @@ var Archive = class {
       const name = new TextDecoder("utf-8").decode(nameBytes);
       this.alloc(["class", name, schema]);
       this.classSlot.set(name, this.nextSlot - 1);
+      if (!this.firstClassSlot.has(name)) {
+        this.firstClassSlot.set(name, this.nextSlot - 1);
+      }
       this.classSchema.set(name, schema);
       return this.newObj(r, name);
     }
@@ -2822,6 +2836,45 @@ var Archive = class {
     const layCs = this.classSlot.get("CLayer");
     if (layCs !== void 0 && isClassRef(this.data, at, layCs)) return true;
     return unmatchedClassRef && (tag & 32768) !== 0 && tag !== 65535;
+  }
+  // A tag may point at a line style right after its 21-byte tail: nothing
+  // (u16 0) for a plain tag, the style written in full on first use (a new
+  // CCustomLineStyle class record, or a class-ref once the class is known),
+  // or a back-ref to the style object a previous tag already wrote. Only
+  // these forms are consumed; everything else is left for the callers below.
+  //
+  // The slot-base probe (single- and no-material files) numbers from 1<<20,
+  // so the file's own class-refs and back-refs cannot be looked up there:
+  // a class-ref is matched through its distance from the CLayer class-ref
+  // (the same in both numberings), and once a style has been read, any
+  // other plain object ref at this position is the style's back-ref.
+  readClayerLineStyle(r) {
+    if (r.pos + 2 > this.data.length) return;
+    const tag = r.peekU16();
+    const cls = "CCustomLineStyle";
+    const probing = this.walkBase >= 1 << 20;
+    if (tag === 65535) {
+      const at = r.pos + 4;
+      if (at + 2 + cls.length > this.data.length || (this.data[at] | this.data[at + 1] << 8) !== cls.length || !matchesAscii(this.data, at + 2, cls)) {
+        return;
+      }
+    } else if (tag & 32768) {
+      let cs = this.classSlot.get(cls);
+      const lay = this.classSlot.get("CLayer");
+      const lay0 = this.firstClassSlot.get("CLayer");
+      if (cs !== void 0 && lay !== void 0 && lay0 !== void 0) {
+        cs += lay - lay0;
+      }
+      if (cs !== (tag & 32767)) return;
+    } else if (tag === 0 || tag === 32767) {
+      return;
+    } else if (probing) {
+      if (!this.seenLineStyle) return;
+    } else {
+      const ent = this.slots.get(tag);
+      if (ent === void 0 || ent[0] !== "obj" || ent[1] !== cls) return;
+    }
+    this.readObject(r, cls);
   }
   // Colour CLayer ends in a 21-byte tail. Some v18 zero-material files
   // (custom tag listed first, then Layer0) write 12 zero bytes + u32 after
@@ -2942,6 +2995,7 @@ var FIRST_V4 = 4;
 var FIRST_DIB_OBJECT = 6;
 var FIRST_NAMED_INSTANCE = 5;
 var FIRST_INSTANCE_GUID = 14;
+var FIRST_SINGLE_PREAMBLE_LINE_STYLE = 20;
 function earlyPreamble(ar, r) {
   if (ar.ver < FIRST_V4) return { attrs: null, pid: 0, attrsSlot: null };
   return preamble(ar, r);
@@ -3169,14 +3223,28 @@ function readLayer(ar, r) {
   if (flags & 255) {
     const tex = textureBlock(ar, r);
     r.raw(4);
+    ar.readClayerLineStyle(r);
+    ar.skipClayerParentRef(ar.currentObjSlot);
     return { k: "layer", name, hidden: mid.length ? mid[0] : 0, rgba: tex.rgba };
   }
   const rgba = r.raw(4);
   r.utf16();
   r.raw(ar.ver < FIRST_V4 ? 17 : 21);
+  ar.readClayerLineStyle(r);
   ar.skipClayerColourExt();
   ar.skipClayerParentRef(ar.currentObjSlot);
   return { k: "layer", name, hidden: mid.length ? mid[0] : 0, rgba: Array.from(rgba) };
+}
+function readCustomLineStyle(ar, r) {
+  earlyPreamble(ar, r);
+  if (ar.ver < FIRST_SINGLE_PREAMBLE_LINE_STYLE) {
+    earlyPreamble(ar, r);
+  }
+  const name = r.utf16();
+  const pattern = r.utf16();
+  const values = [r.f64(), r.f64(), r.f64()];
+  ar.seenLineStyle = true;
+  return { k: "linestyle", name, pattern, values };
 }
 function textureBlock(ar, r) {
   let s;
@@ -3500,12 +3568,20 @@ function readText(ar, r) {
     r.raw(6);
     attach.push(val);
   }
+  if (attach.length > 0 && ar.textRefStack.length > 0) {
+    ar.textRefStack[ar.textRefStack.length - 1] += attach.length;
+  }
   return { k: "text", text, db, attach, connect, paths };
 }
 function readEntityList(ar, r, count, owner) {
   const ents = [];
+  if (owner === "root") {
+    ar.rootStoppedEarly = false;
+    ar.unreadRootEntities = 0;
+  }
   ar.burnStack.push(0);
   ar.inlineStack.push(/* @__PURE__ */ new Set());
+  ar.textRefStack.push(0);
   try {
     readEntityListInner(ar, r, count, owner, ents);
     for (const slot of ar.inlineStack[ar.inlineStack.length - 1]) {
@@ -3513,14 +3589,21 @@ function readEntityList(ar, r, count, owner) {
       const ent = ar.slots.get(slot);
       ents.push([slot, ent ? ent[1] : null, ent ? ent[2] : null]);
     }
+    if (owner === "root" && ar.rootStoppedEarly) {
+      const phantoms = Math.max(0, ar.burnStack[ar.burnStack.length - 1]);
+      const missing = Math.max(0, count - ents.length);
+      ar.unreadRootEntities = Math.max(0, missing - phantoms);
+    }
     return ents;
   } finally {
     ar.burnStack.pop();
     ar.inlineStack.pop();
+    ar.textRefStack.pop();
   }
 }
 function readEntityListInner(ar, r, count, owner, ents) {
   const view = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+  let textRefsChecked = false;
   while (ents.length < count) {
     const p = r.pos;
     const inline = ar.inlineStack.length > 0 ? ar.inlineStack[ar.inlineStack.length - 1] : null;
@@ -3529,6 +3612,11 @@ function readEntityListInner(ar, r, count, owner, ents) {
       if (next === null || !inline.has(next)) {
         break;
       }
+    }
+    const textRefs = ar.textRefStack.length > 0 ? ar.textRefStack[ar.textRefStack.length - 1] : 0;
+    if (owner === "root" && !textRefsChecked && textRefs > 0 && ents.length + textRefs >= count) {
+      textRefsChecked = true;
+      if (rootListEndsAt(ar, r.data, p)) break;
     }
     const hasBurnCredit = owner === "def" && ar.burnStack.length > 0 && ar.burnStack[ar.burnStack.length - 1] > 0;
     if (hasBurnCredit && p + 25 <= r.data.length && view.getUint32(p, true) === 0 && bytesEqual(r.data.subarray(p + 22, p + 25), STR_MARKER)) {
@@ -3548,6 +3636,7 @@ function readEntityListInner(ar, r, count, owner, ents) {
       }
       if (owner === "root") {
         r.pos = p;
+        ar.rootStoppedEarly = true;
         break;
       }
       if (hasBurnCredit) {
@@ -3558,6 +3647,44 @@ function readEntityListInner(ar, r, count, owner, ents) {
     }
   }
   return ents;
+}
+function rootListEndsAt(ar, data, at) {
+  const r = new R(data, at);
+  const ref = () => {
+    const [kind] = readTag(r);
+    return kind === "null" || kind === "obj";
+  };
+  try {
+    const nrel = r.u32();
+    if (nrel > 1e5) return false;
+    let next = ar.nextSlot;
+    let declared = null;
+    for (let i = 0; i < nrel; i++) {
+      const [kind, slot] = readTag(r);
+      if (kind === "decl") {
+        r.u16();
+        if (new TextDecoder("ascii").decode(r.raw(r.u16())) !== "CRelationship") return false;
+        declared = next++;
+      } else if (kind === "class") {
+        const ent = ar.slots.get(slot);
+        if (slot !== declared && !(ent !== void 0 && ent[0] === "class" && ent[1] === "CRelationship")) return false;
+      } else {
+        return false;
+      }
+      next++;
+      if (!ref()) return false;
+      if (ar.hasPid) skipPid(r);
+      if (!ref() || !ref()) return false;
+    }
+    const gap = ar.ver >= 17 ? 10 : ar.ver >= FIRST_V4 ? 9 : 7;
+    for (let k = 0; k <= gap; k++) {
+      if (bytesEqual(data.subarray(r.pos + k, r.pos + k + 3), STR_MARKER)) return k === gap;
+    }
+    return false;
+  } catch (e) {
+    if (e instanceof RangeError) return false;
+    throw e;
+  }
 }
 function readDefinition(ar, r) {
   preamble(ar, r);
@@ -3692,7 +3819,8 @@ var READERS = {
   CSectionPlane: readSectionPlane,
   CSkFont: readSkFont,
   CDimensionLinear: readDimLinear,
-  CText: readText
+  CText: readText,
+  CCustomLineStyle: readCustomLineStyle
 };
 function isLegacy(data) {
   if (!(data.length >= 4 && data[0] === 255 && data[1] === 254 && data[2] === 255 && data[3] === 14)) {
@@ -3771,7 +3899,7 @@ function probeLayerAnchorBases(data, ver, start, matCount) {
   const layerSlots = [];
   for (let i = 0; i < layerCount; i++) {
     const [s2] = boot.readObject(boot.r, "CLayer");
-    layerSlots.push(s2);
+    if (s2 !== null) layerSlots.push(s2);
   }
   boot.collectTrailingLayers(layerSlots, null, true);
   const [s, n] = boot.readObject(boot.r);
@@ -4347,6 +4475,13 @@ function parseLegacyToRaw(data, options) {
   const { ar, root, layers, materials } = walkResult;
   const slots = ar.slots;
   emitLog(options, "debug", `Legacy walk complete: ${materials.length} materials, ${layers.length} layers`);
+  if (ar.unreadRootEntities > 0) {
+    emitLog(
+      options,
+      "warn",
+      `Classic .skp root entity list stopped early after ${root.length} entities (${ar.unreadRootEntities} unread): this file was read only in part`
+    );
+  }
   const imageDefIds = /* @__PURE__ */ new Set();
   for (const ent of slots.values()) {
     if (ent[0] === "obj" && ent[1] === "CImage" && ent[2]) {
@@ -4472,7 +4607,8 @@ function parseLegacyToRaw(data, options) {
     materialsMap,
     materialsByFolder: /* @__PURE__ */ new Map(),
     styles: [],
-    defsDict
+    defsDict,
+    unreadRootEntities: ar.unreadRootEntities
   };
 }
 
@@ -14668,7 +14804,8 @@ function parseToRaw(buffer, options) {
     materialsMap,
     materialsByFolder,
     styles,
-    defsDict
+    defsDict,
+    unreadRootEntities: 0
   };
 }
 function parseSkp(buffer, options) {
