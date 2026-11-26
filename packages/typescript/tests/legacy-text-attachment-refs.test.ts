@@ -23,9 +23,9 @@ import { LogLevel } from '../src/observability';
  * the items read plus those refs reach it, the list ends there if the root's
  * end follows: a u32 count of the root's relationships, that many
  * CRelationship records, the version's fixed run of bytes (7 in SketchUp 3, 9
- * in 4 to 2016, 10 from 2017) and then a string. If it doesn't, the list does
- * not count them, and the loop reads on as before. A list where no text took
- * a ref, and a definition's list, read as they did.
+ * in 4 to 2016, 10 from 2017) and then a string. If it doesn't, the loop
+ * reads on as before. A list where no text took a ref, and a definition's
+ * list, read as they did.
  */
 
 const TEXT = 1, FONT_CLASS = 2, FONT = 3, THING = 4, EDGE = 5, REL = 6; // pre-registered slots

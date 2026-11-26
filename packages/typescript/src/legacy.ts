@@ -1610,11 +1610,15 @@ function readEntityListInner(
     // takes the escaped form the loop takes, and a root list can follow a
     // text with back-refs to edges that root faces already wrote in full.
     // Once the items read plus the refs taken reach the count, the list ends
-    // here if the root's end follows. If it doesn't, the list doesn't count
-    // them, and the loop reads on as before. This sum and the one above stay
+    // here if the root's end follows. If it doesn't, the loop reads on as
+    // before. A root list with burned indices (see registerBurn) never stops
+    // here: its items and refs reach the count only past its end, where the
+    // end check fails, so it reads as before. This sum and the one above stay
     // apart, so no item counts twice: a text's ref to an instance written in
     // its path counts here, and the instance is still kept once, after the
-    // loop (see readEntityList).
+    // loop (see readEntityList). Inside the loop the sum reaches the count
+    // only if a text took a ref, so textRefs > 0 adds nothing to the
+    // condition; it is kept to name the case.
     const textRefs = ar.textRefStack.length > 0 ? ar.textRefStack[ar.textRefStack.length - 1] : 0;
     if (owner === 'root' && !textRefsChecked && textRefs > 0 && ents.length + textRefs >= count) {
       textRefsChecked = true;
